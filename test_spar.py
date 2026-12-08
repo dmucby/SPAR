@@ -84,9 +84,13 @@ SEMANTIC_PALETTE = np.array([
 
 def semantic_labels_to_color(labels_hw: np.ndarray) -> np.ndarray:
     """Map semantic class IDs to RGB colors."""
-    H, W = labels_hw.shape
-    color = SEMANTIC_PALETTE[labels_hw.clip(0, NUM_SEMANTIC_CLASSES - 1)]  # [H, W, 3]
-    return color
+    from colorsys import hsv_to_rgb
+    size = int(labels_hw.max()) + 1
+    palette = SEMANTIC_PALETTE
+    if size > len(palette):
+        extra = [hsv_to_rgb((i * .618034) % 1, .67, .94) for i in range(len(palette), size)]
+        palette = np.vstack((palette, np.uint8(np.array(extra) * 255)))
+    return palette[labels_hw]
 
 
 
@@ -100,6 +104,8 @@ def save_video(frames, video_path, fps=24):
     h, w = frames[0].shape[:2]
     fourcc = cv2.VideoWriter_fourcc(*'mp4v')
     out = cv2.VideoWriter(video_path, fourcc, fps, (w, h))
+    if not out.isOpened():
+        raise OSError(f"Could not open MP4 writer for {video_path}")
     
     try:
         for frame in frames:
@@ -171,113 +177,44 @@ def decode_rendered_semantic(rendered_semantic, lseg_model, target_size, labelse
 
 
 @torch.no_grad()
-def render_video_with_semantic(
-    actual_model,
-    result,
-    num_frames=60,
-    loop_video=True,
-    labelset=None
-):
-    """Render RGB and semantic videos with the available model interface."""
-    if labelset is None:
-        labelset = SEMANTIC_LABELS
-        
-    device = next(actual_model.parameters()).device
-    
-    if hasattr(actual_model, 'render_video_with_segmentation'):
-        result = actual_model.render_video_with_segmentation(
-            result,
-            traj_type="interpolate",
-            num_frames=num_frames,
-            loop_video=loop_video,
-            order_poses=False,
-            labels=labelset
-        )
-        
-        video_rgb = result.video_rendering[0]  # [num_frames, 3, H, W]
-        video_semantic = result.video_segmentation[0] if hasattr(result, 'video_segmentation') else None
-        
-        return video_rgb, video_semantic
-    
-    elif hasattr(actual_model, 'render_video'):
-        result = actual_model.render_video(
-            result,
-            traj_type="interpolate",
-            num_frames=num_frames,
-            loop_video=loop_video,
-            order_poses=False
-        )
-        
-        video_rgb = result.video_rendering[0]  # [num_frames, 3, H, W]
-        
-        video_semantic = None
-        if hasattr(result, 'video_semantic') and result.video_semantic is not None:
-            video_sem_features = result.video_semantic[0]  # [num_frames, 512, H//2, W//2]
-            
-            lseg_model = getattr(actual_model, 'lseg_model', None)
-            if lseg_model is not None:
-                semantic_list = []
-                target_h = video_rgb.shape[-2]
-                target_w = video_rgb.shape[-1]
-                
-                for f_idx in range(video_sem_features.shape[0]):
-                    sem_feat = video_sem_features[f_idx:f_idx+1].to(device)
-                    sem_labels = decode_rendered_semantic(
-                        sem_feat,
-                        lseg_model,
-                        target_size=(target_h, target_w),
-                        labelset=labelset
-                    )
-                    semantic_list.append(sem_labels[0].cpu())
-                
-                video_semantic = torch.stack(semantic_list, dim=0)  # [num_frames, H, W]
-        
-        return video_rgb, video_semantic
-    
-    elif hasattr(actual_model, 'render_images_video'):
-        scene_tokens = getattr(result, 'scene_tokens', None)
-        if scene_tokens is None:
-            raise ValueError("No scene_tokens found in result for render_images_video")
-        
-        c2w = result.input.c2w if hasattr(result, 'input') and hasattr(result.input, 'c2w') else None
-        fxfycxcy = result.input.fxfycxcy if hasattr(result, 'input') and hasattr(result.input, 'fxfycxcy') else None
-        
-        if c2w is None or fxfycxcy is None:
-            raise ValueError("Missing camera parameters for video rendering")
-        
-        video_result = actual_model.render_images_video(
-            scene_tokens, c2w, fxfycxcy, 
-            normalized=True
-        )
-        
-        video_rgb = video_result.rendered_images_video[0]
-        
-        video_semantic = None
-        if hasattr(video_result, 'video_semantic') and video_result.video_semantic is not None:
-            video_sem_features = video_result.video_semantic[0]
-            
-            lseg_model = getattr(actual_model, 'lseg_model', None)
-            if lseg_model is not None:
-                semantic_list = []
-                target_h = video_rgb.shape[-2]
-                target_w = video_rgb.shape[-1]
-                
-                for f_idx in range(video_sem_features.shape[0]):
-                    sem_feat = video_sem_features[f_idx:f_idx+1].to(device)
-                    sem_labels = decode_rendered_semantic(
-                        sem_feat,
-                        lseg_model,
-                        target_size=(target_h, target_w),
-                        labelset=labelset
-                    )
-                    semantic_list.append(sem_labels[0].cpu())
-                
-                video_semantic = torch.stack(semantic_list, dim=0)
-        
-        return video_rgb, video_semantic
-    
-    else:
-        raise NotImplementedError("Model does not support video rendering")
+def render_video_with_semantic(model, result, num_frames, loop_video, labelset, batch_idx,
+                               video_dir, camera_path=None):
+    """Export the exact rendered cameras and unthresholded query logits with each clip."""
+    from utils.camera_utils import sample_camera_path
+
+    os.makedirs(video_dir, exist_ok=True)
+    prefix = os.path.join(video_dir, f"{batch_idx:04d}")
+    target = result.target_idx[batch_idx]
+    cams, intr = result.c2w[batch_idx].float(), result.fxfycxcy[batch_idx].float()
+    path, ks = camera_path if camera_path is not None else sample_camera_path(
+        cams[target], intr[target], num_frames, loop_video)
+    if path.shape != (num_frames,4,4) or ks.shape != (num_frames,4):
+        raise ValueError("Explicit camera track does not match the requested frame budget")
+    np.savez(prefix + "_cameras.npz", c2w=path.cpu().numpy(), fxfycxcy=ks.cpu().numpy(),
+             input_c2w=cams[result.input_idx[batch_idx]].cpu().numpy(),
+             input_fxfycxcy=intr[result.input_idx[batch_idx]].cpu().numpy(),
+             target_c2w=cams[target].cpu().numpy(), target_fxfycxcy=intr[target].cpu().numpy(),
+             labels=np.asarray(labelset))
+    moment = result.moment_scale
+    rgb, labels, scores = [], [], None
+    tokens = result.scene_tokens[batch_idx:batch_idx+1]
+    for i in range(num_frames):
+        out = model.render_views(tokens, path[i:i+1], ks[i:i+1],
+                                 None if moment is None else moment[batch_idx])
+        rgb.append(out.rendered_images[0,0].float().cpu())
+        if out.get("rendered_sem_features") is not None:
+            logits = model.lseg_model.decode_to_logits(out.rendered_sem_features, labelset).float()
+            full = F.interpolate(logits, size=rgb[-1].shape[-2:], mode="bilinear", align_corners=False)
+            labels.append((full[0].argmax(dim=0)+1).int().cpu())
+            # Continuous scores at quarter resolution; only the display layer takes argmax.
+            small = F.avg_pool2d(full, kernel_size=4)[0].half().cpu().numpy()
+            if scores is None:
+                scores = np.lib.format.open_memmap(prefix + "_logits.npy", mode="w+",
+                    dtype=np.float16, shape=(num_frames, *small.shape))
+            scores[i] = small
+    if scores is not None:
+        scores.flush()
+    return torch.stack(rgb), torch.stack(labels) if labels else None
 
 
 @torch.no_grad()
@@ -1308,8 +1245,7 @@ def main():
 
         try:
             with torch.no_grad(), torch.autocast(enabled=True, device_type="cuda", dtype=amp_dtype):
-                result = _unwrap(model)(data, create_visual=False, render_video=False) \
-                    if ddp.use_ddp else model(data, create_visual=False, render_video=False)
+                result = actual_model(data, return_scene=args.render_video)
 
             batch_results = evaluate_batch(
                 result, gt_masks, args, lpips_fn_spatial, lpips_fn_standard, scene_name,
@@ -1337,38 +1273,17 @@ def main():
                     )
             
             if args.render_video:
-                try:
-                    B = result.render.shape[0]
-                    for b_idx in range(B):
-                        sn = scene_name[b_idx] if isinstance(scene_name, (list, tuple)) else scene_name
-                        
-                        video_rgb, video_semantic = render_video_with_semantic(
-                            actual_model,
-                            result,
-                            num_frames=args.num_frames,
-                            loop_video=args.loop_video,
-                            labelset=labelset if use_semantic else SEMANTIC_LABELS
-                        )
-                        
-                        if video_rgb is not None:
-                            rgb_path, sem_path, combined_path = save_rendering_videos(
-                                video_rgb,
-                                video_semantic,
-                                args.output_dir,
-                                sn,
-                                b_idx,
-                                fps=args.fps
-                            )
-                            if ddp.is_main:
-                                pbar.write(f"Saved video: {combined_path or rgb_path}")
-                            
-                except Exception as video_e:
-                    import traceback
-                    print(f"[Rank {ddp.global_rank}] [WARN] Video rendering failed for {scene_name_str}: {video_e}")
-                    traceback.print_exc()
+                for b_idx, sn in enumerate(scene_name if isinstance(scene_name, (list, tuple)) else [scene_name]):
+                    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=device.type == "cuda"):
+                        rgb, semantic = render_video_with_semantic(
+                            actual_model, result, args.num_frames, args.loop_video,
+                            labelset or SEMANTIC_LABELS, b_idx, os.path.join(args.output_dir, "videos", sn))
+                    save_rendering_videos(rgb, semantic, args.output_dir, sn, b_idx, fps=args.fps)
 
         except Exception as e:
             print(f"[Rank {ddp.global_rank}] [ERROR] Scene {scene_name_str}: {e}")
+            if args.render_video:
+                raise
             continue
 
     if ddp.use_ddp:

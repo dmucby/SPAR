@@ -242,6 +242,50 @@ def get_ordered_poses_and_k(
     return ordered_poses, ordered_ks
 
 
+def sample_camera_path(poses, intrinsics, num_frames, loop=False):
+    """Sample an exact-length path; include each distinct knot once, even on a loop."""
+    if poses.ndim != 3 or poses.shape[1:] != (4, 4) or intrinsics.shape != (len(poses), 4):
+        raise ValueError("Expected camera-to-world [V,4,4] and normalized intrinsics [V,4]")
+    if not len(poses) or num_frames < 1:
+        raise ValueError("A camera path needs at least one pose and frame")
+    p = poses.detach().cpu().double().numpy()
+    k = intrinsics.detach().cpu().double().numpy()
+    if not np.isfinite(p).all() or not np.isfinite(k).all() or np.any(k[:, :2] <= 0):
+        raise ValueError("Invalid pose or focal length")
+    keep = [0]
+    for i in range(1, len(p)):
+        if not (np.allclose(p[i], p[keep[-1]]) and np.allclose(k[i], k[keep[-1]])):
+            keep.append(i)
+    if loop and len(keep) > 1 and np.allclose(p[keep[0]], p[keep[-1]]) and np.allclose(k[keep[0]], k[keep[-1]]):
+        keep.pop()
+    if len(keep) == 1:
+        return poses[:1].expand(num_frames,-1,-1), intrinsics[:1].expand(num_frames,-1)
+    if num_frames < len(keep):
+        raise ValueError("Frame budget must cover every distinct key view")
+    knots = keep + ([keep[0]] if loop else [])
+    pairs = list(zip(knots, knots[1:]))
+    distance = np.array([np.linalg.norm(p[b,:3,3]-p[a,:3,3]) for a,b in pairs])
+    if distance.sum() < 1e-8:
+        distance = np.array([math.acos(np.clip((np.trace(p[a,:3,:3].T @ p[b,:3,:3])-1)/2,-1,1)) for a,b in pairs])
+    weights = distance / distance.sum() if distance.sum() > 1e-8 else np.ones(len(pairs))/len(pairs)
+    extra = (num_frames - len(keep))*weights
+    steps = 1 + np.floor(extra).astype(int)
+    left = num_frames - int(not loop) - steps.sum()
+    steps[np.argsort(-(extra % 1), kind="stable")[:left]] += 1
+    path, ks = [], []
+    for (a,b), n in zip(pairs, steps):
+        qa, qb = (quaternion_from_matrix(p[j]) for j in (a,b))
+        for u in np.arange(n)/n:
+            rt = quaternion_matrix(quaternion_slerp(qa, qb, u))
+            rt[:3,3] = (1-u)*p[a,:3,3] + u*p[b,:3,3]
+            path.append(rt)
+            ks.append((1-u)*k[a] + u*k[b])
+    if not loop:
+        path.append(p[keep[-1]])
+        ks.append(k[keep[-1]])
+    return poses.new_tensor(np.stack(path)), intrinsics.new_tensor(np.stack(ks))
+
+
 def get_interpolated_poses_many(
     poses: Float[Tensor, "num_poses 3 4"],
     Ks: Float[Tensor, "num_poses 3 3"],

@@ -950,6 +950,8 @@ class SPAR(nn.Module):
         paste_masks=None,
         pseudo_masks=None,
         is_dynamic_scene=False,
+        encode_only=False,
+        return_scene=False,
     ):
         """Run joint CV-DRP, photometric, and semantic reconstruction."""
         device = data['image'].device
@@ -1014,6 +1016,9 @@ class SPAR(nn.Module):
         )
         plucker_rays = rearrange(plucker_rays, '(b v) c h w -> b v c h w', b=b, v=v_all)
 
+        moment_scale = None
+        if self.plucker_norm_mode == 'per_scene' and (encode_only or return_scene or render_video):
+            moment_scale = plucker_rays[:, :, :3].abs().flatten(1).amax(1).clamp_min(1e-6)
         plucker_rays = self._normalize_plucker_rays(plucker_rays)
 
         # Plücker ray tokenization
@@ -1163,6 +1168,12 @@ class SPAR(nn.Module):
         all_tokens = self.run_encoder_geom(all_tokens)
         scene_tokens, _ = all_tokens.split([n_scene, v_input * n + n_sem], dim=1)
 
+        if encode_only:
+            return edict(scene_tokens=scene_tokens, c2w=pred_c2w_all,
+                         fxfycxcy=pred_fxfycxcy_all, input_idx=input_idx, target_idx=target_idx,
+                         moment_scale=moment_scale, input=input, target=target,
+                         motion_mask_input_raw=cv_drp_result_input['pixel_mask'])
+
         # Step 8: Rendering (RGB + Semantic)
         plucker_emb_target = plucker_emb_target + self.view_type_embedding.weight[1]
 
@@ -1184,7 +1195,7 @@ class SPAR(nn.Module):
                 c2w_target = rearrange(c2w_target, 'b v c d -> (b v) c d')
                 fxfycxcy_target = rearrange(fxfycxcy_target, 'b v c -> (b v) c')
                 vis_only_results = self.render_images_video(
-                    scene_tokens, c2w_target, fxfycxcy_target, normalized=normalized,
+                    scene_tokens, c2w_target, fxfycxcy_target, normalized=normalized, moment_scale=moment_scale,
                 )
 
         # Step 9: Loss (L_spar + L_semantic)
@@ -1323,12 +1334,38 @@ class SPAR(nn.Module):
             result.gt_c2w_canonical = pose_loss_stats.gt_c2w_canonical
             result.gt_fxfycxcy = pose_loss_stats.gt_fxfycxcy_norm
 
+        if return_scene:
+            result.scene_tokens = scene_tokens
+            result.moment_scale = moment_scale
+
         if create_visual and render_video:
             result.video_rendering = vis_only_results.rendered_images_video.detach()
 
         return result
 
     # Render helpers
+
+    @torch.no_grad()
+    def encode_scene(self, data):
+        """Encode observations and predict their cameras once, skipping rendering and losses."""
+        return self.forward(data, encode_only=True)
+
+    @torch.no_grad()
+    def render_views(self, scene_tokens, c2w, fxfycxcy, moment_scale=None):
+        """Jointly decode RGB and dense features at explicit poses for one encoded scene."""
+        if scene_tokens.shape[0] != 1 or c2w.shape != (len(fxfycxcy), 4, 4):
+            raise ValueError("Expected one scene and matching camera parameters")
+        rays = cam_info_to_plucker(c2w, fxfycxcy, self.config.model.target_image, normalized=True)[None]
+        if self.plucker_norm_mode == 'per_scene':
+            if moment_scale is None:
+                raise ValueError("Use the ray scale from the original scene encoding")
+            rays[:, :, :3] /= moment_scale.reshape(1,1,1,1,1)
+        else:
+            rays = self._normalize_plucker_rays(rays)
+        bias = self.view_type_embedding.weight[1]
+        rgb = self.target_pose_tokenizer2(rays) + bias
+        sem = self.target_pose_tokenizer_semantic(rays) + bias if self.enable_semantic_feature_supervision else None
+        return self._render_images_with_semantic(scene_tokens, rgb, sem)
 
     def _render_images_with_semantic(self, scene_tokens, target_tokens_rgb, target_tokens_sem=None):
         """Render RGB and semantic features from the shared scene tokens."""
@@ -1470,64 +1507,25 @@ class SPAR(nn.Module):
             )
         return tokens
 
-    def render_images_video(self, scene_tokens_all, c2w_all, fxfycxcy_all, normalized=False):
-        with torch.no_grad():
-            scene_tokens_all = scene_tokens_all.detach()
-            c2w_all, fxfycxcy_all = c2w_all.detach(), fxfycxcy_all.detach()
-            b, _, d = scene_tokens_all.shape
-            bv = c2w_all.shape[0]
-            v = bv // b
-            c2w_all = rearrange(c2w_all, '(b v) x y -> b v x y', v=v)
-            fxfycxcy_all = rearrange(fxfycxcy_all, '(b v) x -> b v x', v=v)
-            device = scene_tokens_all.device
-            all_renderings = []
-            num_frames = self.config.inference.render_video_config.num_frames
-            traj_type = self.config.inference.render_video_config.traj_type
-            for i in range(b):
-                scene_tokens = scene_tokens_all[i]
-                c2ws = c2w_all[i]
-                fxfycxcy = fxfycxcy_all[i]
-                if traj_type == "interpolate":
-                    Ks = torch.zeros((c2ws.shape[0], 3, 3), device=device)
-                    Ks[:, 0, 0], Ks[:, 1, 1] = fxfycxcy[:, 0], fxfycxcy[:, 1]
-                    Ks[:, 0, 2], Ks[:, 1, 2] = fxfycxcy[:, 2], fxfycxcy[:, 3]
-                    c2ws, Ks = camera_utils.get_interpolated_poses_many(
-                        c2ws[:, :3, :4], Ks, num_frames, order_poses=False
-                    )
-                    frame_c2ws = torch.cat([
-                        c2ws.to(device),
-                        torch.tensor([[[0, 0, 0, 1]]], device=device).repeat(c2ws.shape[0], 1, 1)
-                    ], dim=1)
-                    frame_fxfycxcy = torch.zeros((c2ws.shape[0], 4), device=device)
-                    frame_fxfycxcy[:, 0], frame_fxfycxcy[:, 1] = Ks[:, 0, 0], Ks[:, 1, 1]
-                    frame_fxfycxcy[:, 2], frame_fxfycxcy[:, 3] = Ks[:, 0, 2], Ks[:, 1, 2]
-                elif traj_type == "same":
-                    frame_c2ws, frame_fxfycxcy = c2ws.clone(), fxfycxcy.clone()
-                else:
-                    raise NotImplementedError
-                plucker = cam_info_to_plucker(
-                    frame_c2ws, frame_fxfycxcy, self.config.model.target_image, normalized=normalized
-                )
-                # Match the Plucker-ray normalization used by forward().
-                plucker = self._normalize_plucker_rays(plucker.unsqueeze(0)).squeeze(0)
-                plk_emb = self.target_pose_tokenizer2(plucker.unsqueeze(0))
-                v_r = plk_emb.shape[0]
-                sc = scene_tokens.unsqueeze(0).repeat(v_r, 1, 1)
-                at = torch.cat([plk_emb, sc], dim=1)
-                nt, ns = plk_emb.shape[1], sc.shape[1]
-                at = self.decoder_ln(at)
-                at = self.run_decoder(at)
-                target_tokens, _ = at.split([nt, ns], dim=1)
-                rendered = self.image_token_decoder(target_tokens)
-                ps = self.config.model.target_image.patch_size
-                rendered = rearrange(
-                    rendered, "(b v) (h w) (p1 p2 c) -> b v c (h p1) (w p2)",
-                    v=v_r, h=self.target_latent_h, w=self.target_latent_w,
-                    p1=ps, p2=ps, c=3
-                ).squeeze(0)
-                all_renderings.append(rendered)
-            all_renderings = torch.stack(all_renderings)
-        return edict(rendered_images_video=all_renderings)
+    @torch.no_grad()
+    def render_images_video(self, scene_tokens_all, c2w_all, fxfycxcy_all, normalized=False, moment_scale=None):
+        """Legacy visualization entry point, using the same joint decoder as evaluation."""
+        cfg = self.config.inference.render_video_config
+        batch = len(scene_tokens_all)
+        shape = self.config.model.target_image
+        movies = []
+        for i, (poses, ks) in enumerate(zip(c2w_all.reshape(batch,-1,4,4), fxfycxcy_all.reshape(batch,-1,4))):
+            if not normalized:
+                ks = ks / ks.new_tensor([shape.width, shape.height, shape.width, shape.height])
+            if cfg.traj_type == "interpolate":
+                poses, ks = camera_utils.sample_camera_path(poses.float(), ks.float(), cfg.num_frames, cfg.get("loop_video", False))
+            elif cfg.traj_type != "same":
+                raise ValueError(f"Unknown trajectory: {cfg.traj_type}")
+            frames = [self.render_views(scene_tokens_all[i:i+1], p[None], k[None],
+                                        None if moment_scale is None else moment_scale[i]).rendered_images[0,0]
+                      for p,k in zip(poses,ks)]
+            movies.append(torch.stack(frames))
+        return edict(rendered_images_video=torch.stack(movies))
 
     @torch.no_grad()
     def load_ckpt(self, load_path, strict=False):

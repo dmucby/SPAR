@@ -175,6 +175,10 @@ done
 
 The public evaluator uses raw CV-DRP masks. SAM2 refinement is disabled. `--mask_source gt` is retained only as an oracle diagnostic.
 
+**Trajectory export.** Add `--render_video --num_frames 60 --no_loop_video` to the evaluation command to encode each scene once and jointly render RGB and semantic features along its predicted target cameras. The frame count is for the entire path. Translation length determines the number of frames between distinct target views; segment endpoints are not duplicated. Omit `--no_loop_video` for a closed path.
+
+Under `videos/<scene>/`, the evaluator writes RGB, semantic and side-by-side MP4s, normalized intrinsics and camera-to-world matrices (`*_cameras.npz`), and continuous, spatially pooled query logits (`*_logits.npy`, FP16, frames by labels by height by width). The label order is stored with the cameras. Set `model.lseg.labelset` to choose the text prompts. The hosted [interactive demo](https://dmucby.github.io/projects/SPAR/#videos) compares the two methods at the same interpolation fractions between six held-out views, using each method's own pose estimates.
+
 ---
 
 ## 5. Results
